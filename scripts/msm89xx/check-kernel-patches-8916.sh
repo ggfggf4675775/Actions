@@ -422,11 +422,11 @@ check_ath_landing 'dpu_ne = 1'         'drivers/net/wireless/ath/wcn36xx/txrx.c'
 check_ath_landing 'ieee80211_has_protected' 'drivers/net/wireless/ath/wcn36xx/txrx.c' '102-rx-decryption-flags' || ath_land_fail=$((ath_land_fail+1))
 check_ath_landing 'fw_dead'          'drivers/net/wireless/ath/wcn36xx/smd.c'   '99z-dead-fw-remove'   || ath_land_fail=$((ath_land_fail+1))
 if ls "$SCRIPTS/target/linux/msm89xx/patches-7.4"/100[0-4]-*.patch >/dev/null 2>&1; then
-	check_landing 'scan_timeout_work'   'drivers/net/wireless/ath/wcn36xx/main.c' || ath_land_fail=$((ath_land_fail+1))
-	check_landing '!wcn->scan_req'      'drivers/net/wireless/ath/wcn36xx/smd.c'  || ath_land_fail=$((ath_land_fail+1))
-	check_landing 'DELETE_BSS_TRIES'    'drivers/net/wireless/ath/wcn36xx/smd.c'  || ath_land_fail=$((ath_land_fail+1))
-	check_landing 'flushing stale scan' 'net/wireless/core.c'                     || ath_land_fail=$((ath_land_fail+1))
-	check_landing 'dpu_ne = 1'         'drivers/net/wireless/ath/wcn36xx/txrx.c' || ath_land_fail=$((ath_land_fail+1))
+	check_ath_landing 'scan_timeout_work'   'drivers/net/wireless/ath/wcn36xx/main.c' '97-scan-timeout'   || ath_land_fail=$((ath_land_fail+1))
+	check_ath_landing '!wcn->scan_req'      'drivers/net/wireless/ath/wcn36xx/smd.c'  '98-drop-scan-ind'  || ath_land_fail=$((ath_land_fail+1))
+	check_ath_landing 'DELETE_BSS_TRIES'    'drivers/net/wireless/ath/wcn36xx/smd.c'  '99-retry-delete-bss' || ath_land_fail=$((ath_land_fail+1))
+	check_ath_landing 'flushing stale scan' 'net/wireless/core.c'                     '100-flush-stale-scan' || ath_land_fail=$((ath_land_fail+1))
+	check_ath_landing 'dpu_ne = 1'         'drivers/net/wireless/ath/wcn36xx/txrx.c' '101-ampdu-latch'   || ath_land_fail=$((ath_land_fail+1))
 fi
 if [ "$ath_land_fail" -gt 0 ]; then
 	echo "::error::$ath_land_fail wcn36xx patch landing check(s) failed, blocked"
