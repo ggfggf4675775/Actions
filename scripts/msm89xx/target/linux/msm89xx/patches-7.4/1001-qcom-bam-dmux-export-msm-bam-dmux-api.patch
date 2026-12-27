@@ -1,0 +1,385 @@
+diff --git a/drivers/net/wwan/qcom_bam_dmux.c b/drivers/net/wwan/qcom_bam_dmux.c
+--- a/drivers/net/wwan/qcom_bam_dmux.c
++++ b/drivers/net/wwan/qcom_bam_dmux.c
+@@ -23,6 +23,7 @@
+ #include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include <net/pkt_sched.h>
++#include <linux/soc/qcom/bam_dmux.h>
+ 
+ #define BAM_DMUX_BUFFER_SIZE		SZ_2K
+ #define BAM_DMUX_HDR_SIZE		sizeof(struct bam_dmux_hdr)
+@@ -31,6 +32,11 @@
+ 
+ #define BAM_DMUX_HDR_MAGIC		0x33fc
+ 
++/* RMNET_DMUX_API: skb->cb 里的标记（cb 有 48 字节可用） */
++#define BAM_DMUX_API_CB_OFF		0
++#define BAM_DMUX_API_CB_MAGIC		0xab
++#define BAM_DMUX_API_NO_CH		0xff
++
+ #define BAM_DMUX_AUTOSUSPEND_DELAY	1000
+ #define BAM_DMUX_REMOTE_TIMEOUT		msecs_to_jiffies(2000)
+ 
+@@ -91,6 +97,9 @@
+ 	DECLARE_BITMAP(remote_channels, BAM_DMUX_NUM_CH);
+ 	struct work_struct register_netdev_work;
+ 	struct net_device *netdevs[BAM_DMUX_NUM_CH];
++
++	/* RMNET_DMUX_API: 被外部 gadget(f_rmnet) 接管时的回调 */
++	struct bam_dmux_api_channel channels[BAM_DMUX_NUM_CH];
+ };
+ 
+ struct bam_dmux_netdev {
+@@ -98,6 +107,9 @@
+ 	u8 ch;
+ };
+ 
++/* RMNET_DMUX_API: 全平台只有一个 bam_dmux 实例 */
++static struct bam_dmux *bam_dmux_global;
++
+ static void bam_dmux_pc_vote(struct bam_dmux *dmux, bool enable)
+ {
+ 	reinit_completion(&dmux->pc_ack_completion);
+@@ -182,10 +194,25 @@
+ static void bam_dmux_tx_callback(void *data)
+ {
+ 	struct bam_dmux_skb_dma *skb_dma = data;
++	struct bam_dmux *dmux = skb_dma->dmux;
+ 	struct sk_buff *skb = skb_dma->skb;
++	u8 api_ch = BAM_DMUX_API_NO_CH;
++
++	/* RMNET_DMUX_API: 该 skb 是从 msm_bam_dmux_write() 来的？
++	 * 它把通道号放在 skb->cb[BAM_DMUX_API_CB_OFF]。
++	 * 若是 -> 把写完成事件交给回调（由 f_rmnet 负责释放 skb），
++	 * 否则走原来的 dev_consume_skb_any。 */
++	if (skb && skb->cb[BAM_DMUX_API_CB_OFF] == BAM_DMUX_API_CB_MAGIC)
++		api_ch = skb->cb[BAM_DMUX_API_CB_OFF + 1];
+ 
+ 	bam_dmux_tx_done(skb_dma);
+-	dev_consume_skb_any(skb);
++
++	if (api_ch < BAM_DMUX_NUM_CH && dmux->channels[api_ch].notify)
++		dmux->channels[api_ch].notify(dmux->channels[api_ch].priv,
++					     BAM_DMUX_WRITE_DONE,
++					     (unsigned long)skb);
++	else if (skb)
++		dev_consume_skb_any(skb);
+ }
+ 
+ static bool bam_dmux_skb_dma_submit_tx(struct bam_dmux_skb_dma *skb_dma)
+@@ -505,7 +532,20 @@
+ 	struct bam_dmux *dmux = skb_dma->dmux;
+ 	struct sk_buff *skb = skb_dma->skb;
+ 	struct bam_dmux_hdr *hdr = (struct bam_dmux_hdr *)skb->data;
+-	struct net_device *netdev = dmux->netdevs[hdr->ch];
++	struct net_device *netdev;
++
++	/* RMNET_DMUX_API: 该通道被外部模块接管？交给它，不进内核网络栈 */
++	if (dmux->channels[hdr->ch].notify) {
++		skb_pull(skb, sizeof(*hdr));
++		skb_trim(skb, hdr->len);
++		skb_dma->skb = NULL;
++		dmux->channels[hdr->ch].notify(dmux->channels[hdr->ch].priv,
++					     BAM_DMUX_RECEIVE,
++					     (unsigned long)skb);
++		return;
++	}
++
++	netdev = dmux->netdevs[hdr->ch];
+ 
+ 	if (!netdev || !netif_running(netdev)) {
+ 		dev_warn(dmux->dev, "Data for inactive channel %u\n", hdr->ch);
+@@ -546,6 +586,12 @@
+ 
+ 	dev_dbg(dmux->dev, "open channel: %u\n", hdr->ch);
+ 
++	/* RMNET_DMUX_API: 该通道已被 f_rmnet 接管，不走内核 netdev */
++	if (dmux->channels[hdr->ch].notify) {
++		set_bit(hdr->ch, dmux->remote_channels);
++		return;
++	}
++
+ 	if (__test_and_set_bit(hdr->ch, dmux->remote_channels)) {
+ 		dev_warn(dmux->dev, "Channel already open: %u\n", hdr->ch);
+ 		return;
+@@ -570,7 +616,8 @@
+ 		return;
+ 	}
+ 
+-	if (netdev)
++	/* RMNET_DMUX_API: USB 接管的通道，不动 netdev */
++	if (!dmux->channels[hdr->ch].notify && netdev)
+ 		netif_device_detach(netdev);
+ }
+ 
+@@ -861,6 +908,7 @@
+ 
+ 	dmux->dev = dev;
+ 	platform_set_drvdata(pdev, dmux);
++	bam_dmux_global = dmux;
+ 
+ 	dmux->pc_irq = platform_get_irq_byname(pdev, "pc");
+ 	if (dmux->pc_irq < 0)
+@@ -958,6 +1006,8 @@
+ 	rtnl_unlock();
+ 	cancel_work_sync(&dmux->tx_wakeup_work);
+ 
++	bam_dmux_global = NULL;
++
+ 	/* Drop our own power vote */
+ 	pm_runtime_disable(dev);
+ 	pm_runtime_dont_use_autosuspend(dev);
+@@ -988,6 +1038,175 @@
+ 	{ .compatible = "qcom,bam-dmux" },
+ 	{ /* sentinel */ }
+ };
++
++/* ==================================================================
++ * RMNET_DMUX_API: 给 USB gadget (f_rmnet) 用的导出接口
++ * 形态与 Qualcomm Android 3.10 的 msm_bam_dmux_* 一致
++ * ================================================================== */
++
++static void bam_dmux_api_tx_release(struct bam_dmux_skb_dma *skb_dma)
++{
++	/* 仅用于错误路径：把 skb 从 tx 队列里摘掉并释放 */
++	struct sk_buff *skb = skb_dma->skb;
++
++	bam_dmux_tx_done(skb_dma);
++	if (skb)
++		dev_kfree_skb_any(skb);
++}
++
++int msm_bam_dmux_open(uint32_t id, void *priv,
++		      void (*notify)(void *priv, int event_type,
++				     unsigned long data))
++{
++	struct bam_dmux *dmux = bam_dmux_global;
++
++	if (!dmux)
++		return -ENODEV;
++	if (id >= BAM_DMUX_NUM_CH)
++		return -EINVAL;
++	if (dmux->channels[id].notify)
++		return -EBUSY;
++
++	dmux->channels[id].priv = priv;
++	dmux->channels[id].notify = notify;
++
++	/* 这个通道如果已经有 netdev，down 掉，别再进内核网络栈 */
++	if (dmux->netdevs[id])
++		netif_device_detach(dmux->netdevs[id]);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_open);
++
++int msm_bam_dmux_close(uint32_t id)
++{
++	struct bam_dmux *dmux = bam_dmux_global;
++
++	if (!dmux)
++		return -ENODEV;
++	if (id >= BAM_DMUX_NUM_CH)
++		return -EINVAL;
++
++	dmux->channels[id].notify = NULL;
++	dmux->channels[id].priv = NULL;
++
++	if (dmux->netdevs[id])
++		netif_device_attach(dmux->netdevs[id]);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_close);
++
++int msm_bam_dmux_write(uint32_t id, struct sk_buff *skb)
++{
++	struct bam_dmux *dmux = bam_dmux_global;
++	struct bam_dmux_skb_dma *skb_dma;
++	struct bam_dmux_hdr *hdr;
++	unsigned int head, pad, tail;
++	int ret;
++
++	if (!dmux)
++		return -ENODEV;
++	if (id >= BAM_DMUX_NUM_CH)
++		return -EINVAL;
++	if (!dmux->channels[id].notify)
++		return -EINVAL;
++
++	/* 和 bam_dmux_tx_prepare_skb() 一样的头处理，只是 ch 用参数 id */
++	head = needed_room(skb_headroom(skb), BAM_DMUX_HDR_SIZE);
++	pad = sizeof(u32) - skb->len % sizeof(u32);
++	tail = needed_room(skb_tailroom(skb), pad);
++	if (head || tail || skb_cloned(skb)) {
++		ret = pskb_expand_head(skb, head, tail, GFP_ATOMIC);
++		if (ret)
++			return ret;
++	}
++
++	hdr = skb_push(skb, sizeof(*hdr));
++	hdr->magic = BAM_DMUX_HDR_MAGIC;
++	hdr->signal = 0;
++	hdr->cmd = BAM_DMUX_CMD_DATA;
++	hdr->pad = pad;
++	hdr->ch = id;
++	hdr->len = skb->len - sizeof(*hdr);
++	if (pad)
++		skb_put_zero(skb, pad);
++
++	/* 打上 cb sentinel：写完成时 tx_callback 靠它认出这是 api 出口的 skb */
++	skb->cb[BAM_DMUX_API_CB_OFF] = BAM_DMUX_API_CB_MAGIC;
++	skb->cb[BAM_DMUX_API_CB_OFF + 1] = id;
++
++	skb_dma = bam_dmux_tx_queue(dmux, skb);
++	if (!skb_dma) {
++		/* 队满：回滚 hdr，交给调用方决定重试或丢弃 */
++		skb_pull(skb, sizeof(*hdr));
++		if (pad)
++			skb_trim(skb, skb->len - pad);
++		return -EAGAIN;
++	}
++
++	ret = pm_runtime_get_sync(dmux->dev);
++	if (ret < 0)
++		goto tx_fail;
++
++	if (!bam_dmux_skb_dma_map(skb_dma, DMA_TO_DEVICE)) {
++		ret = -ENOMEM;
++		goto tx_fail;
++	}
++	if (!bam_dmux_skb_dma_submit_tx(skb_dma)) {
++		ret = -EIO;
++		goto tx_fail;
++	}
++
++	dma_async_issue_pending(dmux->tx);
++	return 0;
++
++tx_fail:
++	bam_dmux_api_tx_release(skb_dma);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_write);
++
++/* ---- 其余 6 个：u_bam.c 不用，做成 stub ---- */
++
++int msm_bam_dmux_kickoff_ul_wakeup(void)
++{
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_kickoff_ul_wakeup);
++
++int msm_bam_dmux_ul_power_vote(void)
++{
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_ul_power_vote);
++
++int msm_bam_dmux_ul_power_unvote(void)
++{
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_ul_power_unvote);
++
++int msm_bam_dmux_is_ch_full(uint32_t id)
++{
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_is_ch_full);
++
++int msm_bam_dmux_is_ch_low(uint32_t id)
++{
++	return 1;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_is_ch_low);
++
++int msm_bam_dmux_reg_notify(void *priv,
++			    void (*notify)(void *priv, int event_type,
++					   unsigned long data))
++{
++	return 0;
++}
++EXPORT_SYMBOL_GPL(msm_bam_dmux_reg_notify);
++
+ MODULE_DEVICE_TABLE(of, bam_dmux_of_match);
+ 
+ static struct platform_driver bam_dmux_driver = {
+
+diff --git a/include/linux/soc/qcom/bam_dmux.h b/include/linux/soc/qcom/bam_dmux.h
+new file mode 100644
+index 0000000..0000001
+--- /dev/null
++++ b/include/linux/soc/qcom/bam_dmux.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * RMNET_DMUX_API — bam_dmux 对外导出接口
++ * （形态对齐 Qualcomm Android 3.10 的 mach/bam_dmux.h）
++ */
++#ifndef _LINUX_SOC_QCOM_BAM_DMUX_H
++#define _LINUX_SOC_QCOM_BAM_DMUX_H
++
++#include <linux/types.h>
++#include <linux/skbuff.h>
++
++#ifdef CONFIG_QCOM_BAM_DMUX
++int msm_bam_dmux_open(uint32_t id, void *priv,
++		      void (*notify)(void *priv, int event_type,
++				     unsigned long data));
++int msm_bam_dmux_close(uint32_t id);
++int msm_bam_dmux_write(uint32_t id, struct sk_buff *skb);
++int msm_bam_dmux_kickoff_ul_wakeup(void);
++int msm_bam_dmux_ul_power_vote(void);
++int msm_bam_dmux_ul_power_unvote(void);
++int msm_bam_dmux_is_ch_full(uint32_t id);
++int msm_bam_dmux_is_ch_low(uint32_t id);
++int msm_bam_dmux_reg_notify(void *priv,
++			    void (*notify)(void *priv, int event_type,
++					   unsigned long data));
++#else
++static inline int msm_bam_dmux_open(uint32_t id, void *priv,
++		      void (*notify)(void *priv, int event_type,
++				     unsigned long data)) { return -ENODEV; }
++static inline int msm_bam_dmux_close(uint32_t id) { return -ENODEV; }
++static inline int msm_bam_dmux_write(uint32_t id, struct sk_buff *skb)
++{ return -ENODEV; }
++static inline int msm_bam_dmux_kickoff_ul_wakeup(void) { return -ENODEV; }
++static inline int msm_bam_dmux_ul_power_vote(void) { return -ENODEV; }
++static inline int msm_bam_dmux_ul_power_unvote(void) { return -ENODEV; }
++static inline int msm_bam_dmux_is_ch_full(uint32_t id) { return -ENODEV; }
++static inline int msm_bam_dmux_is_ch_low(uint32_t id) { return -ENODEV; }
++static inline int msm_bam_dmux_reg_notify(void *priv,
++		      void (*notify)(void *priv, int event_type,
++				     unsigned long data)) { return -ENODEV; }
++#endif
++
++/* --- 通道（与 bam_dmux 内部 BAM_DMUX_CH_DATA_x 对齐） --- */
++enum bam_dmux_api_channel_id {
++	BAM_DMUX_DATA_RMNET_0 = 0,
++	BAM_DMUX_DATA_RMNET_1,
++	BAM_DMUX_DATA_RMNET_2,
++	BAM_DMUX_DATA_RMNET_3,
++	BAM_DMUX_DATA_RMNET_4,
++	BAM_DMUX_DATA_RMNET_5,
++	BAM_DMUX_DATA_RMNET_6,
++	BAM_DMUX_DATA_RMNET_7,
++	BAM_DMUX_NUM_CHANNELS
++};
++
++/* --- 事件类型（notify 回调的 event_type） --- */
++enum bam_dmux_api_event {
++	BAM_DMUX_RECEIVE = 0,	/* data = struct sk_buff *（RX data） */
++	BAM_DMUX_WRITE_DONE,	/* data = struct sk_buff *（TX done） */
++	BAM_DMUX_UL_CONNECTED,
++	BAM_DMUX_UL_DISCONNECTED,
++};
++
++/* --- 每通道的回调结构（在 qcom_bam_dmux.c 内部是数组元素类型） --- */
++struct bam_dmux_api_channel {
++	void *priv;
++	void (*notify)(void *priv, int event_type, unsigned long data);
++};
++
++#endif
