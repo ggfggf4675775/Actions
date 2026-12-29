@@ -75,3 +75,7 @@ cp "$GITHUB_WORKSPACE/scripts/msm89xx/patches/090-linux7-fix-in_irq.patch" "$GIT
 cp "$GITHUB_WORKSPACE/scripts/msm89xx/patches/091-aic8800-fix-nl80211-key-type.patch" "$GITHUB_WORKSPACE/openwrt/package/kernel/aic8800/patches/091-aic8800-fix-nl80211-key-type.patch"
 
 cp "$GITHUB_WORKSPACE/scripts/msm89xx/patches/092-aic8800-add-oem-usb-ids.patch" "$GITHUB_WORKSPACE/openwrt/package/kernel/aic8800/patches/092-aic8800-add-oem-usb-ids.patch"
+
+
+# RmNet gadget (1002): enable kmod-usb-gadget-rmnet
+bash "$GITHUB_WORKSPACE/scripts/msm89xx/enable-rmnet.sh"
