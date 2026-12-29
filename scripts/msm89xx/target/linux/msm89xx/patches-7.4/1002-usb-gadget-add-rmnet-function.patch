@@ -1,0 +1,738 @@
+diff --git a/drivers/usb/gadget/Kconfig b/drivers/usb/gadget/Kconfig
+index 7652155..71793ed 100644
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -185,6 +185,9 @@ config USB_F_SUBSET
+ 
+ config USB_F_RNDIS
+ 	tristate
++config USB_F_RMNET
++	tristate
++
+ 
+ config USB_F_MASS_STORAGE
+ 	tristate
+diff --git a/drivers/usb/gadget/function/Makefile b/drivers/usb/gadget/function/Makefile
+index 7ce1637..448e93b 100644
+--- a/drivers/usb/gadget/function/Makefile
++++ b/drivers/usb/gadget/function/Makefile
+@@ -28,6 +28,8 @@ obj-$(CONFIG_USB_F_EEM)		+= usb_f_eem.o
+ usb_f_ecm_subset-y		:= f_subset.o
+ obj-$(CONFIG_USB_F_SUBSET)	+= usb_f_ecm_subset.o
+ usb_f_rndis-y			:= f_rndis.o rndis.o
++usb_f_rmnet-y			:= f_rmnet.o
++obj-$(CONFIG_USB_F_RMNET)		+= usb_f_rmnet.o
+ obj-$(CONFIG_USB_F_RNDIS)	+= usb_f_rndis.o
+ usb_f_mass_storage-y		:= f_mass_storage.o storage_common.o
+ obj-$(CONFIG_USB_F_MASS_STORAGE)+= usb_f_mass_storage.o
+diff --git a/b/drivers/usb/gadget/function/f_rmnet.c b/drivers/usb/gadget/function/f_rmnet.c
+new file mode 100644
+index 0000000..c731202
+--- /dev/null
++++ b/drivers/usb/gadget/function/f_rmnet.c
+@@ -0,0 +1,705 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * USB RmNet function driver for Qualcomm MSM8916 (BAM-DMUX bridge).
++ *
++ * Ported from the Qualcomm Android kernel f_rmnet.c (Copyright (c)
++ * 2011-2012, Code Aurora Forum) to the mainline configfs usb_function API,
++ * and wired to the exported msm_bam_dmux_* API from qcom_bam_dmux.
++ *
++ * USB interface:
++ *   vendor-specific (0xff/0xff/0xff), 3 endpoints:
++ *     notify  interrupt IN  16 bytes
++ *     in      bulk      IN  512 (HS)  - modem -> host
++ *     out     bulk      OUT 512 (HS)  - host -> modem
++ *
++ * The bulk endpoints carry raw IP packets straight to BAM-DMUX channel 0.
++ */
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/err.h>
++#include <linux/slab.h>
++#include <linux/device.h>
++#include <linux/spinlock.h>
++#include <linux/workqueue.h>
++#include <linux/skbuff.h>
++#include <linux/list.h>
++#include <linux/usb/ch9.h>
++#include <linux/usb/gadget.h>
++#include <linux/usb/composite.h>
++#include <linux/usb/cdc.h>
++#include <linux/soc/qcom/bam_dmux.h>
++#include <linux/configfs.h>
++
++#define RMNET_NOTIFY_INTERVAL	5
++#define RMNET_MAX_NOTIFY_SIZE	sizeof(struct usb_cdc_notification)
++#define RMNET_CHANNEL		0
++#define RMNET_RX_BUF_SIZE	16384
++#define RMNET_TX_BUF_SIZE	16384
++#define RMNET_RX_QLEN_MAX	512
++
++struct rmnet_ctrl_pkt {
++	void		*buf;
++	int		len;
++	struct list_head list;
++};
++
++struct f_rmnet {
++	struct usb_function	func;
++	struct usb_ep		*in;
++	struct usb_ep		*out;
++	struct usb_ep		*notify;
++	struct usb_request	*notify_req;
++	struct usb_request	*in_req;
++	struct usb_request	*out_req;
++
++	int			ifc_id;
++	u8			port_num;
++	int			online;
++	int			in_busy;
++	struct sk_buff		*in_skb;
++	int			opened;
++	spinlock_t		lock;
++	struct list_head	cpkt_resp_q;
++	atomic_t		notify_count;
++
++	struct sk_buff_head	rx_q;
++	struct work_struct	rx_work;
++};
++
++static struct usb_interface_descriptor rmnet_interface_desc = {
++	.bLength =		USB_DT_INTERFACE_SIZE,
++	.bDescriptorType =	USB_DT_INTERFACE,
++	.bNumEndpoints =	3,
++	.bInterfaceClass =	USB_CLASS_VENDOR_SPEC,
++	.bInterfaceSubClass =	USB_CLASS_VENDOR_SPEC,
++	.bInterfaceProtocol =	USB_CLASS_VENDOR_SPEC,
++};
++
++static struct usb_endpoint_descriptor rmnet_fs_notify_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_IN,
++	.bmAttributes =		USB_ENDPOINT_XFER_INT,
++	.wMaxPacketSize =	__constant_cpu_to_le16(RMNET_MAX_NOTIFY_SIZE),
++	.bInterval =		1 << RMNET_NOTIFY_INTERVAL,
++};
++
++static struct usb_endpoint_descriptor rmnet_fs_in_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_IN,
++	.bmAttributes =		USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize =	__constant_cpu_to_le16(64),
++};
++
++static struct usb_endpoint_descriptor rmnet_fs_out_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_OUT,
++	.bmAttributes =		USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize =	__constant_cpu_to_le16(64),
++};
++
++static struct usb_descriptor_header *rmnet_fs_function[] = {
++	(struct usb_descriptor_header *)&rmnet_interface_desc,
++	(struct usb_descriptor_header *)&rmnet_fs_notify_desc,
++	(struct usb_descriptor_header *)&rmnet_fs_in_desc,
++	(struct usb_descriptor_header *)&rmnet_fs_out_desc,
++	NULL,
++};
++
++static struct usb_endpoint_descriptor rmnet_hs_notify_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_IN,
++	.bmAttributes =		USB_ENDPOINT_XFER_INT,
++	.wMaxPacketSize =	__constant_cpu_to_le16(RMNET_MAX_NOTIFY_SIZE),
++	.bInterval =		RMNET_NOTIFY_INTERVAL + 4,
++};
++
++static struct usb_endpoint_descriptor rmnet_hs_in_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_IN,
++	.bmAttributes =		USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize =	__constant_cpu_to_le16(512),
++};
++
++static struct usb_endpoint_descriptor rmnet_hs_out_desc = {
++	.bLength =		USB_DT_ENDPOINT_SIZE,
++	.bDescriptorType =	USB_DT_ENDPOINT,
++	.bEndpointAddress =	USB_DIR_OUT,
++	.bmAttributes =		USB_ENDPOINT_XFER_BULK,
++	.wMaxPacketSize =	__constant_cpu_to_le16(512),
++};
++
++static struct usb_descriptor_header *rmnet_hs_function[] = {
++	(struct usb_descriptor_header *)&rmnet_interface_desc,
++	(struct usb_descriptor_header *)&rmnet_hs_notify_desc,
++	(struct usb_descriptor_header *)&rmnet_hs_in_desc,
++	(struct usb_descriptor_header *)&rmnet_hs_out_desc,
++	NULL,
++};
++
++static struct usb_string rmnet_string_defs[] = {
++	[0].s = "RmNet",
++	{ }
++};
++
++static struct usb_gadget_strings rmnet_string_table = {
++	.language = 0x0409,
++	.strings = rmnet_string_defs,
++};
++
++static struct usb_gadget_strings *rmnet_strings[] = {
++	&rmnet_string_table,
++	NULL,
++};
++
++static inline struct f_rmnet *func_to_rmnet(struct usb_function *f)
++{
++	return container_of(f, struct f_rmnet, func);
++}
++
++static struct usb_request *frmnet_alloc_req(struct usb_ep *ep, unsigned int len,
++					    gfp_t flags)
++{
++	struct usb_request *req;
++
++	req = usb_ep_alloc_request(ep, flags);
++	if (!req)
++		return ERR_PTR(-ENOMEM);
++	req->buf = kzalloc(len, flags);
++	if (!req->buf) {
++		usb_ep_free_request(ep, req);
++		return ERR_PTR(-ENOMEM);
++	}
++	req->length = len;
++	return req;
++}
++
++static void frmnet_free_req(struct usb_ep *ep, struct usb_request *req)
++{
++	if (!req)
++		return;
++	kfree(req->buf);
++	usb_ep_free_request(ep, req);
++}
++
++static struct rmnet_ctrl_pkt *rmnet_alloc_ctrl_pkt(unsigned int len, gfp_t flags)
++{
++	struct rmnet_ctrl_pkt *pkt;
++
++	pkt = kzalloc(sizeof(*pkt), flags);
++	if (!pkt)
++		return NULL;
++	pkt->buf = kmalloc(len, flags);
++	if (!pkt->buf) {
++		kfree(pkt);
++		return NULL;
++	}
++	pkt->len = len;
++	return pkt;
++}
++
++static void rmnet_free_ctrl_pkt(struct rmnet_ctrl_pkt *pkt)
++{
++	if (!pkt)
++		return;
++	kfree(pkt->buf);
++	kfree(pkt);
++}
++
++static void frmnet_notify_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct f_rmnet *dev = req->context;
++	unsigned long flags;
++	struct rmnet_ctrl_pkt *cpkt;
++
++	switch (req->status) {
++	case -ECONNRESET:
++	case -ESHUTDOWN:
++		atomic_set(&dev->notify_count, 0);
++		break;
++	case 0:
++		if (atomic_dec_and_test(&dev->notify_count))
++			break;
++		if (usb_ep_queue(dev->notify, req, GFP_ATOMIC)) {
++			atomic_dec(&dev->notify_count);
++			spin_lock_irqsave(&dev->lock, flags);
++			if (!list_empty(&dev->cpkt_resp_q)) {
++				cpkt = list_first_entry(&dev->cpkt_resp_q,
++						struct rmnet_ctrl_pkt, list);
++				list_del(&cpkt->list);
++				rmnet_free_ctrl_pkt(cpkt);
++			}
++			spin_unlock_irqrestore(&dev->lock, flags);
++		}
++		break;
++	default:
++		pr_err("rmnet notify ep error %d\n", req->status);
++		atomic_set(&dev->notify_count, 0);
++		break;
++	}
++}
++
++static void frmnet_ctrl_response_available(struct f_rmnet *dev)
++{
++	struct usb_request *req = dev->notify_req;
++	struct usb_cdc_notification *event;
++	unsigned long flags;
++
++	if (!req || !req->buf)
++		return;
++	spin_lock_irqsave(&dev->lock, flags);
++	if (!dev->online) {
++		spin_unlock_irqrestore(&dev->lock, flags);
++		return;
++	}
++	if (atomic_inc_return(&dev->notify_count) != 1) {
++		spin_unlock_irqrestore(&dev->lock, flags);
++		return;
++	}
++	event = req->buf;
++	event->bmRequestType = USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE;
++	event->bNotificationType = USB_CDC_NOTIFY_RESPONSE_AVAILABLE;
++	event->wValue = cpu_to_le16(0);
++	event->wIndex = cpu_to_le16(dev->ifc_id);
++	event->wLength = cpu_to_le16(0);
++	spin_unlock_irqrestore(&dev->lock, flags);
++	if (usb_ep_queue(dev->notify, req, GFP_ATOMIC))
++		atomic_dec(&dev->notify_count);
++}
++
++/* Called by the BAM-DMUX driver; may run in softirq context. */
++static void frmnet_bam_notify(void *priv, int event, unsigned long data)
++{
++	struct f_rmnet *dev = priv;
++	struct sk_buff *skb = (struct sk_buff *)data;
++
++	switch (event) {
++	case BAM_DMUX_RECEIVE:
++		if (!skb)
++			break;
++		if (!dev->opened || skb_queue_len(&dev->rx_q) >= RMNET_RX_QLEN_MAX) {
++			dev_kfree_skb_any(skb);
++			break;
++		}
++		skb_queue_tail(&dev->rx_q, skb);
++		schedule_work(&dev->rx_work);
++		break;
++	case BAM_DMUX_WRITE_DONE:
++		if (skb)
++			dev_kfree_skb_any(skb);
++		break;
++	default:
++		break;
++	}
++}
++
++static void frmnet_epin_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct f_rmnet *dev = req->context;
++	struct sk_buff *skb = dev->in_skb;
++
++	dev->in_skb = NULL;
++	if (skb)
++		dev_kfree_skb_any(skb);
++	dev->in_busy = 0;
++	schedule_work(&dev->rx_work);
++}
++
++static void frmnet_rx_work(struct work_struct *w)
++{
++	struct f_rmnet *dev = container_of(w, struct f_rmnet, rx_work);
++	struct sk_buff *skb;
++	unsigned int len;
++	int ret;
++
++	while (dev->online && !dev->in_busy) {
++		skb = skb_dequeue(&dev->rx_q);
++		if (!skb)
++			break;
++		if (!dev->opened || !dev->in->enabled) {
++			dev_kfree_skb_any(skb);
++			continue;
++		}
++		len = min_t(unsigned int, skb->len, RMNET_RX_BUF_SIZE);
++		memcpy(dev->in_req->buf, skb->data, len);
++		dev->in_req->length = len;
++		dev->in_req->context = dev;
++		dev->in_skb = skb;
++		dev->in_busy = 1;
++		ret = usb_ep_queue(dev->in, dev->in_req, GFP_ATOMIC);
++		if (ret) {
++			dev->in_busy = 0;
++			dev->in_skb = NULL;
++			dev_kfree_skb_any(skb);
++		}
++	}
++}
++
++static void frmnet_epout_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct f_rmnet *dev = req->context;
++	struct sk_buff *skb;
++	int ret;
++
++	if (req->status == 0 && req->actual > 0 && dev->opened) {
++		skb = alloc_skb(req->actual, GFP_ATOMIC);
++		if (skb) {
++			skb_put_data(skb, req->buf, req->actual);
++			ret = msm_bam_dmux_write(RMNET_CHANNEL, skb);
++			if (ret)
++				dev_kfree_skb_any(skb);
++		}
++	}
++	if (dev->online && dev->out->enabled) {
++		req->length = RMNET_TX_BUF_SIZE;
++		req->status = 0;
++		if (usb_ep_queue(dev->out, req, GFP_ATOMIC))
++			pr_debug("rmnet: failed to requeue OUT request\n");
++	}
++}
++
++static int frmnet_open_bam(struct f_rmnet *dev)
++{
++	int ret;
++
++	if (dev->opened)
++		return 0;
++	ret = msm_bam_dmux_open(RMNET_CHANNEL, dev, frmnet_bam_notify);
++	if (ret)
++		return ret;
++	dev->opened = 1;
++	return 0;
++}
++
++static void frmnet_close_bam(struct f_rmnet *dev)
++{
++	struct sk_buff *skb;
++
++	if (dev->opened)
++		msm_bam_dmux_close(RMNET_CHANNEL);
++	dev->opened = 0;
++	while ((skb = skb_dequeue(&dev->rx_q)))
++		dev_kfree_skb_any(skb);
++}
++
++static void frmnet_disable(struct usb_function *f)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++	struct rmnet_ctrl_pkt *cpkt;
++	unsigned long flags;
++
++	if (!dev->online)
++		return;
++	dev->online = 0;
++	cancel_work_sync(&dev->rx_work);
++	frmnet_close_bam(dev);
++
++	if (dev->out && dev->out->enabled)
++		usb_ep_disable(dev->out);
++	if (dev->in && dev->in->enabled)
++		usb_ep_disable(dev->in);
++	if (dev->notify && dev->notify->enabled)
++		usb_ep_disable(dev->notify);
++
++	dev->in_busy = 0;
++	spin_lock_irqsave(&dev->lock, flags);
++	while (!list_empty(&dev->cpkt_resp_q)) {
++		cpkt = list_first_entry(&dev->cpkt_resp_q,
++					struct rmnet_ctrl_pkt, list);
++		list_del(&cpkt->list);
++		rmnet_free_ctrl_pkt(cpkt);
++	}
++	spin_unlock_irqrestore(&dev->lock, flags);
++	atomic_set(&dev->notify_count, 0);
++}
++
++static int frmnet_set_alt(struct usb_function *f, unsigned intf, unsigned alt)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++	struct usb_gadget *g = dev->func.config->cdev->gadget;
++	int ret;
++
++	if (dev->online)
++		frmnet_disable(f);
++
++	ret = config_ep_by_speed(g, f, dev->notify);
++	if (ret)
++		return ret;
++	ret = usb_ep_enable(dev->notify);
++	if (ret)
++		return ret;
++	ret = config_ep_by_speed(g, f, dev->in);
++	if (ret)
++		goto err;
++	ret = usb_ep_enable(dev->in);
++	if (ret)
++		goto err;
++	ret = config_ep_by_speed(g, f, dev->out);
++	if (ret)
++		goto err;
++	ret = usb_ep_enable(dev->out);
++	if (ret)
++		goto err;
++
++	dev->online = 1;
++	ret = frmnet_open_bam(dev);
++	if (ret)
++		pr_warn("rmnet: bam-dmux open failed: %d\n", ret);
++	else
++		pr_info("rmnet: BAM-DMUX channel %d opened\n", RMNET_CHANNEL);
++
++	dev->out_req->context = dev;
++	dev->out_req->complete = frmnet_epout_complete;
++	dev->out_req->status = 0;
++	dev->out_req->length = RMNET_TX_BUF_SIZE;
++	usb_ep_queue(dev->out, dev->out_req, GFP_ATOMIC);
++	dev->in_req->context = dev;
++	dev->in_req->complete = frmnet_epin_complete;
++
++	if (g->speed == USB_SPEED_HIGH)
++		pr_info("rmnet: high speed, IN=%s OUT=%s NOTIFY=%s\n",
++			dev->in->name, dev->out->name, dev->notify->name);
++	return 0;
++
++err:
++	if (dev->in && dev->in->enabled)
++		usb_ep_disable(dev->in);
++	if (dev->notify && dev->notify->enabled)
++		usb_ep_disable(dev->notify);
++	dev->online = 0;
++	return ret;
++}
++
++static int frmnet_get_alt(struct usb_function *f, unsigned intf)
++{
++	return 0;
++}
++
++static int frmnet_setup(struct usb_function *f, const struct usb_ctrlrequest *ctrl)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++	struct usb_composite_dev *cdev = f->config->cdev;
++	struct usb_request *req = cdev->req;
++	u16 w_value = le16_to_cpu(ctrl->wValue);
++	u16 w_index = le16_to_cpu(ctrl->wIndex);
++	u16 w_length = le16_to_cpu(ctrl->wLength);
++	struct rmnet_ctrl_pkt *cpkt;
++	unsigned long flags;
++	unsigned int len;
++	int ret = -EOPNOTSUPP;
++
++	if (!dev->online)
++		return -ENOTCONN;
++
++	switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
++	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
++			| USB_CDC_SEND_ENCAPSULATED_COMMAND:
++		/* TODO: forward the encapsulated QMI command to the modem. */
++		ret = w_length;
++		break;
++	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
++			| USB_CDC_GET_ENCAPSULATED_RESPONSE:
++		if (w_value)
++			break;
++		spin_lock_irqsave(&dev->lock, flags);
++		if (list_empty(&dev->cpkt_resp_q)) {
++			spin_unlock_irqrestore(&dev->lock, flags);
++			/* No pending QMI response: return zero-length success. */
++			ret = 0;
++			break;
++		}
++		cpkt = list_first_entry(&dev->cpkt_resp_q,
++					struct rmnet_ctrl_pkt, list);
++		list_del(&cpkt->list);
++		spin_unlock_irqrestore(&dev->lock, flags);
++		len = min_t(unsigned int, w_length, cpkt->len);
++		memcpy(req->buf, cpkt->buf, len);
++		rmnet_free_ctrl_pkt(cpkt);
++		ret = len;
++		break;
++	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
++			| USB_CDC_REQ_SET_CONTROL_LINE_STATE:
++		ret = 0;
++		break;
++	default:
++		ret = -EOPNOTSUPP;
++		break;
++	}
++
++	if (ret >= 0) {
++		req->zero = (ret < w_length);
++		req->length = ret;
++		ret = usb_ep_queue(cdev->gadget->ep0, req, GFP_ATOMIC);
++	}
++	return ret;
++}
++
++static int frmnet_bind(struct usb_configuration *c, struct usb_function *f)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++	struct usb_composite_dev *cdev = c->cdev;
++	struct usb_ep *ep;
++	int ret;
++
++	dev->ifc_id = usb_interface_id(c, f);
++	if (dev->ifc_id < 0)
++		return dev->ifc_id;
++	rmnet_interface_desc.bInterfaceNumber = dev->ifc_id;
++
++	ep = usb_ep_autoconfig(cdev->gadget, &rmnet_fs_in_desc);
++	if (!ep)
++		return -ENODEV;
++	ep->driver_data = cdev;
++	dev->in = ep;
++
++	ep = usb_ep_autoconfig(cdev->gadget, &rmnet_fs_out_desc);
++	if (!ep) {
++		ret = -ENODEV;
++		goto err_out;
++	}
++	ep->driver_data = cdev;
++	dev->out = ep;
++
++	ep = usb_ep_autoconfig(cdev->gadget, &rmnet_fs_notify_desc);
++	if (!ep) {
++		ret = -ENODEV;
++		goto err_notify;
++	}
++	ep->driver_data = cdev;
++	dev->notify = ep;
++
++	dev->in_req = frmnet_alloc_req(dev->in, RMNET_RX_BUF_SIZE, GFP_KERNEL);
++	dev->out_req = frmnet_alloc_req(dev->out, RMNET_TX_BUF_SIZE, GFP_KERNEL);
++	dev->notify_req = frmnet_alloc_req(dev->notify, RMNET_MAX_NOTIFY_SIZE,
++					   GFP_KERNEL);
++	if (IS_ERR(dev->in_req) || IS_ERR(dev->out_req) ||
++	    IS_ERR(dev->notify_req)) {
++		ret = -ENOMEM;
++		goto err_alloc;
++	}
++	dev->notify_req->complete = frmnet_notify_complete;
++	dev->notify_req->context = dev;
++
++	rmnet_hs_in_desc.bEndpointAddress = rmnet_fs_in_desc.bEndpointAddress;
++	rmnet_hs_out_desc.bEndpointAddress = rmnet_fs_out_desc.bEndpointAddress;
++	rmnet_hs_notify_desc.bEndpointAddress = rmnet_fs_notify_desc.bEndpointAddress;
++	ret = usb_assign_descriptors(f, rmnet_fs_function, rmnet_hs_function,
++				     NULL, NULL);
++	if (ret)
++		goto err_alloc;
++
++	return 0;
++
++err_alloc:
++	if (!IS_ERR_OR_NULL(dev->notify_req))
++		frmnet_free_req(dev->notify, dev->notify_req);
++	if (!IS_ERR_OR_NULL(dev->out_req))
++		frmnet_free_req(dev->out, dev->out_req);
++	if (!IS_ERR_OR_NULL(dev->in_req))
++		frmnet_free_req(dev->in, dev->in_req);
++	dev->notify->driver_data = NULL;
++	dev->notify = NULL;
++err_notify:
++	dev->out->driver_data = NULL;
++	dev->out = NULL;
++err_out:
++	dev->in->driver_data = NULL;
++	dev->in = NULL;
++	return ret;
++}
++
++static void frmnet_unbind(struct usb_configuration *c, struct usb_function *f)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++
++	frmnet_disable(f);
++	frmnet_free_req(dev->notify, dev->notify_req);
++	frmnet_free_req(dev->out, dev->out_req);
++	frmnet_free_req(dev->in, dev->in_req);
++	usb_free_all_descriptors(f);
++}
++
++static void frmnet_attr_release(struct config_item *item)
++{
++	struct usb_function_instance *fi =
++		container_of(to_config_group(item), struct usb_function_instance, group);
++
++	usb_put_function_instance(fi);
++}
++
++static struct configfs_item_operations frmnet_item_ops = {
++	.release = frmnet_attr_release,
++};
++
++static struct config_item_type frmnet_func_type = {
++	.ct_item_ops = &frmnet_item_ops,
++	.ct_owner = THIS_MODULE,
++};
++
++/* configfs instance wrapper */
++struct frmnet_instance {
++	struct usb_function_instance func_inst;
++};
++
++static void frmnet_free_instance(struct usb_function_instance *fi)
++{
++	struct frmnet_instance *inst = container_of(fi,
++					struct frmnet_instance, func_inst);
++
++	kfree(inst);
++}
++
++static struct usb_function_instance *frmnet_alloc_inst(void)
++{
++	struct frmnet_instance *inst;
++
++	inst = kzalloc(sizeof(*inst), GFP_KERNEL);
++	if (!inst)
++		return ERR_PTR(-ENOMEM);
++	inst->func_inst.free_func_inst = frmnet_free_instance;
++	config_group_init_type_name(&inst->func_inst.group, "",
++				    &frmnet_func_type);
++	return &inst->func_inst;
++}
++
++static void frmnet_free_func(struct usb_function *f)
++{
++	struct f_rmnet *dev = func_to_rmnet(f);
++
++	kfree(dev);
++}
++
++static struct usb_function *frmnet_alloc_func(struct usb_function_instance *fi)
++{
++	struct f_rmnet *dev;
++
++	dev = kzalloc(sizeof(*dev), GFP_KERNEL);
++	if (!dev)
++		return ERR_PTR(-ENOMEM);
++
++	dev->func.name = "rmnet";
++	dev->func.strings = rmnet_strings;
++	dev->func.bind = frmnet_bind;
++	dev->func.unbind = frmnet_unbind;
++	dev->func.set_alt = frmnet_set_alt;
++	dev->func.get_alt = frmnet_get_alt;
++	dev->func.disable = frmnet_disable;
++	dev->func.setup = frmnet_setup;
++	dev->func.free_func = frmnet_free_func;
++
++	spin_lock_init(&dev->lock);
++	INIT_LIST_HEAD(&dev->cpkt_resp_q);
++	atomic_set(&dev->notify_count, 0);
++	skb_queue_head_init(&dev->rx_q);
++	INIT_WORK(&dev->rx_work, frmnet_rx_work);
++
++	return &dev->func;
++}
++
++DECLARE_USB_FUNCTION_INIT(rmnet, frmnet_alloc_inst, frmnet_alloc_func);
++MODULE_DESCRIPTION("Qualcomm RmNet USB gadget function (BAM-DMUX)");
++MODULE_LICENSE("GPL v2");
