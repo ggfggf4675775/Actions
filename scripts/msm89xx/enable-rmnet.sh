@@ -28,4 +28,10 @@ $(eval $(call KernelPackage,usb-gadget-rmnet))
     print('usb.mk: added kmod-usb-gadget-rmnet')
 PY
 grep -q '^CONFIG_PACKAGE_kmod-usb-gadget-rmnet=' .config || echo 'CONFIG_PACKAGE_kmod-usb-gadget-rmnet=y' >> .config
+# Also enable the kernel symbol itself: kmod KCONFIG is a dependency check,
+# it does not turn the new kernel Kconfig symbol on by itself.
+if [ -f target/linux/msm89xx/config-7.4 ]; then
+	grep -q '^CONFIG_USB_F_RMNET=' target/linux/msm89xx/config-7.4 || echo 'CONFIG_USB_F_RMNET=m' >> target/linux/msm89xx/config-7.4
+	echo 'kernel config USB_F_RMNET=m enabled'
+fi
 echo 'rmnet gadget enabled'
