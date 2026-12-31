@@ -1,0 +1,23 @@
+From: Windows DSH <noreply@localhost>
+Subject: [PATCH] usb: gadget: make USB_F_RMNET visible to kconfig
+
+The hidden tristate USB_F_RMNET added by 1002 is dropped by
+olddefconfig even when CONFIG_USB_F_RMNET=m is written into
+target/linux/msm89xx/config-7.4. Give the symbol a prompt and a
+dependency on USB_LIBCOMPOSITE so the selected =m value survives
+and usb_f_rmnet.ko is actually built.
+
+---
+--- a/drivers/usb/gadget/Kconfig
++++ b/drivers/usb/gadget/Kconfig
+@@ -185,8 +185,9 @@ config USB_F_SUBSET
+ 
+ config USB_F_RNDIS
+ 	tristate
+ config USB_F_RMNET
+-	tristate
++	tristate "USB RmNet function (BAM-DMUX)"
++	depends on USB_LIBCOMPOSITE
+ 
+ 
+ config USB_F_MASS_STORAGE
