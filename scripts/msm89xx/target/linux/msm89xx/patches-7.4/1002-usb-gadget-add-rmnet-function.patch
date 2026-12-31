@@ -27,7 +27,7 @@ index 7ce1637..448e93b 100644
  obj-$(CONFIG_USB_F_MASS_STORAGE)+= usb_f_mass_storage.o
 diff --git a/b/drivers/usb/gadget/function/f_rmnet.c b/drivers/usb/gadget/function/f_rmnet.c
 new file mode 100644
-index 0000000..c731202
+index 0000000..cbb4409
 --- /dev/null
 +++ b/drivers/usb/gadget/function/f_rmnet.c
 @@ -0,0 +1,705 @@
@@ -55,6 +55,7 @@ index 0000000..c731202
 +#include <linux/spinlock.h>
 +#include <linux/workqueue.h>
 +#include <linux/skbuff.h>
++#include <linux/netdevice.h>
 +#include <linux/list.h>
 +#include <linux/usb/ch9.h>
 +#include <linux/usb/gadget.h>
@@ -219,7 +220,7 @@ index 0000000..c731202
 +	usb_ep_free_request(ep, req);
 +}
 +
-+static struct rmnet_ctrl_pkt *rmnet_alloc_ctrl_pkt(unsigned int len, gfp_t flags)
++static struct rmnet_ctrl_pkt * __maybe_unused rmnet_alloc_ctrl_pkt(unsigned int len, gfp_t flags)
 +{
 +	struct rmnet_ctrl_pkt *pkt;
 +
@@ -276,7 +277,7 @@ index 0000000..c731202
 +	}
 +}
 +
-+static void frmnet_ctrl_response_available(struct f_rmnet *dev)
++static void __maybe_unused frmnet_ctrl_response_available(struct f_rmnet *dev)
 +{
 +	struct usb_request *req = dev->notify_req;
 +	struct usb_cdc_notification *event;
@@ -518,7 +519,6 @@ index 0000000..c731202
 +	struct usb_composite_dev *cdev = f->config->cdev;
 +	struct usb_request *req = cdev->req;
 +	u16 w_value = le16_to_cpu(ctrl->wValue);
-+	u16 w_index = le16_to_cpu(ctrl->wIndex);
 +	u16 w_length = le16_to_cpu(ctrl->wLength);
 +	struct rmnet_ctrl_pkt *cpkt;
 +	unsigned long flags;
