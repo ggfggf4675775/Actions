@@ -12,7 +12,7 @@ if 'KernelPackage/usb-gadget-rmnet' not in s:
   KCONFIG:=CONFIG_USB_F_RMNET
   FILES:= $(LINUX_DIR)/drivers/usb/gadget/function/usb_f_rmnet.ko
   AUTOLOAD:=$(call AutoLoad,52,usb_f_rmnet)
-  $(call AddDepends/usbgadget,+kmod-usb-lib-composite)
+  $(call AddDepends/usbgadget,+kmod-usb-lib-composite +kmod-bam-dmux)
 endef
 define KernelPackage/usb-gadget-rmnet/description
   Qualcomm RmNet USB gadget function using qcom_bam_dmux.
