@@ -27,10 +27,10 @@ index 7ce1637..448e93b 100644
  obj-$(CONFIG_USB_F_MASS_STORAGE)+= usb_f_mass_storage.o
 diff --git a/b/drivers/usb/gadget/function/f_rmnet.c b/drivers/usb/gadget/function/f_rmnet.c
 new file mode 100644
-index 0000000..cbb4409
+index 0000000..1fa62f4
 --- /dev/null
 +++ b/drivers/usb/gadget/function/f_rmnet.c
-@@ -0,0 +1,705 @@
+@@ -0,0 +1,890 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * USB RmNet function driver for Qualcomm MSM8916 (BAM-DMUX bridge).
@@ -63,6 +63,8 @@ index 0000000..cbb4409
 +#include <linux/usb/cdc.h>
 +#include <linux/soc/qcom/bam_dmux.h>
 +#include <linux/configfs.h>
++#include <linux/rpmsg.h>
++#include <linux/delay.h>
 +
 +#define RMNET_NOTIFY_INTERVAL	5
 +#define RMNET_MAX_NOTIFY_SIZE	sizeof(struct usb_cdc_notification)
@@ -98,7 +100,19 @@ index 0000000..cbb4409
 +
 +	struct sk_buff_head	rx_q;
 +	struct work_struct	rx_work;
++
++	struct list_head	ctrl_tx_q;
++	struct work_struct	ctrl_tx_work;
 +};
++
++static DEFINE_MUTEX(frmnet_ctrl_mutex);
++static struct rpmsg_endpoint *frmnet_ctrl_ept;
++static struct f_rmnet *frmnet_active_dev;
++static bool frmnet_ctrl_registered;
++
++static void frmnet_ctrl_tx_work(struct work_struct *w);
++static int frmnet_ctrl_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
++			     void *priv, u32 src);
 +
 +static struct usb_interface_descriptor rmnet_interface_desc = {
 +	.bLength =		USB_DT_INTERFACE_SIZE,
@@ -220,7 +234,7 @@ index 0000000..cbb4409
 +	usb_ep_free_request(ep, req);
 +}
 +
-+static struct rmnet_ctrl_pkt * __maybe_unused rmnet_alloc_ctrl_pkt(unsigned int len, gfp_t flags)
++static struct rmnet_ctrl_pkt *rmnet_alloc_ctrl_pkt(unsigned int len, gfp_t flags)
 +{
 +	struct rmnet_ctrl_pkt *pkt;
 +
@@ -277,7 +291,7 @@ index 0000000..cbb4409
 +	}
 +}
 +
-+static void __maybe_unused frmnet_ctrl_response_available(struct f_rmnet *dev)
++static void frmnet_ctrl_response_available(struct f_rmnet *dev)
 +{
 +	struct usb_request *req = dev->notify_req;
 +	struct usb_cdc_notification *event;
@@ -300,10 +314,150 @@ index 0000000..cbb4409
 +	event->wValue = cpu_to_le16(0);
 +	event->wIndex = cpu_to_le16(dev->ifc_id);
 +	event->wLength = cpu_to_le16(0);
++	req->length = RMNET_MAX_NOTIFY_SIZE;
++	req->status = 0;
 +	spin_unlock_irqrestore(&dev->lock, flags);
 +	if (usb_ep_queue(dev->notify, req, GFP_ATOMIC))
 +		atomic_dec(&dev->notify_count);
 +}
++
++static void frmnet_cmd_complete(struct usb_ep *ep, struct usb_request *req)
++{
++	struct f_rmnet *dev = req->context;
++	struct rmnet_ctrl_pkt *cpkt;
++	unsigned long flags;
++
++	if (!dev || req->status || !req->actual)
++		return;
++
++	cpkt = rmnet_alloc_ctrl_pkt(req->actual, GFP_ATOMIC);
++	if (!cpkt) {
++		pr_err("rmnet: failed to allocate control command\n");
++		return;
++	}
++	memcpy(cpkt->buf, req->buf, req->actual);
++
++	spin_lock_irqsave(&dev->lock, flags);
++	if (!dev->online) {
++		spin_unlock_irqrestore(&dev->lock, flags);
++		rmnet_free_ctrl_pkt(cpkt);
++		return;
++	}
++	list_add_tail(&cpkt->list, &dev->ctrl_tx_q);
++	spin_unlock_irqrestore(&dev->lock, flags);
++	schedule_work(&dev->ctrl_tx_work);
++}
++
++static void frmnet_ctrl_tx_work(struct work_struct *w)
++{
++	struct f_rmnet *dev = container_of(w, struct f_rmnet, ctrl_tx_work);
++	struct rmnet_ctrl_pkt *cpkt;
++	struct rpmsg_endpoint *ept;
++	unsigned long flags;
++	int ret;
++	int tries;
++
++	for (;;) {
++		spin_lock_irqsave(&dev->lock, flags);
++		if (list_empty(&dev->ctrl_tx_q)) {
++			spin_unlock_irqrestore(&dev->lock, flags);
++			break;
++		}
++		cpkt = list_first_entry(&dev->ctrl_tx_q, struct rmnet_ctrl_pkt, list);
++		list_del(&cpkt->list);
++		spin_unlock_irqrestore(&dev->lock, flags);
++
++		mutex_lock(&frmnet_ctrl_mutex);
++		ept = frmnet_ctrl_ept;
++		ret = -ENODEV;
++		if (ept) {
++			for (tries = 0; tries < 5; tries++) {
++				ret = rpmsg_send(ept, cpkt->buf, cpkt->len);
++				if (ret != -EAGAIN)
++					break;
++				msleep(2);
++			}
++		}
++		mutex_unlock(&frmnet_ctrl_mutex);
++
++		if (ret)
++			pr_err("rmnet: ctrl tx len=%d failed: %d\n", cpkt->len, ret);
++		else
++			pr_debug("rmnet: ctrl tx len=%d sent to DATA40_CNTL\n", cpkt->len);
++		rmnet_free_ctrl_pkt(cpkt);
++	}
++}
++
++static int frmnet_ctrl_rx_cb(struct rpmsg_device *rpdev, void *data, int len,
++			     void *priv, u32 src)
++{
++	struct f_rmnet *dev = READ_ONCE(frmnet_active_dev);
++	struct rmnet_ctrl_pkt *cpkt;
++	unsigned long flags;
++
++	if (!dev || !data || len <= 0)
++		return 0;
++	cpkt = rmnet_alloc_ctrl_pkt(len, GFP_ATOMIC);
++	if (!cpkt)
++		return 0;
++	memcpy(cpkt->buf, data, len);
++
++	spin_lock_irqsave(&dev->lock, flags);
++	if (!dev->online) {
++		spin_unlock_irqrestore(&dev->lock, flags);
++		rmnet_free_ctrl_pkt(cpkt);
++		return 0;
++	}
++	list_add_tail(&cpkt->list, &dev->cpkt_resp_q);
++	spin_unlock_irqrestore(&dev->lock, flags);
++	frmnet_ctrl_response_available(dev);
++	return 0;
++}
++
++static int frmnet_ctrl_probe(struct rpmsg_device *rpdev)
++{
++	struct rpmsg_endpoint *ept;
++	struct rpmsg_channel_info chinfo = {
++		.src = rpdev->src,
++		.dst = RPMSG_ADDR_ANY,
++	};
++
++	strscpy(chinfo.name, rpdev->id.name, sizeof(chinfo.name));
++	ept = rpmsg_create_ept(rpdev, frmnet_ctrl_rx_cb, NULL, chinfo);
++	if (!ept)
++		return -ENOMEM;
++	mutex_lock(&frmnet_ctrl_mutex);
++	WRITE_ONCE(frmnet_ctrl_ept, ept);
++	mutex_unlock(&frmnet_ctrl_mutex);
++	pr_info("rmnet: DATA40_CNTL rpmsg endpoint ready\n");
++	return 0;
++}
++
++static void frmnet_ctrl_remove(struct rpmsg_device *rpdev)
++{
++	struct rpmsg_endpoint *ept;
++
++	mutex_lock(&frmnet_ctrl_mutex);
++	ept = READ_ONCE(frmnet_ctrl_ept);
++	WRITE_ONCE(frmnet_ctrl_ept, NULL);
++	mutex_unlock(&frmnet_ctrl_mutex);
++	if (ept)
++		rpmsg_destroy_ept(ept);
++}
++
++static const struct rpmsg_device_id frmnet_ctrl_id_table[] = {
++	{ .name = "DATA40_CNTL" },
++	{ },
++};
++
++static struct rpmsg_driver frmnet_ctrl_driver = {
++	.drv = {
++		.name = "f_rmnet_ctrl",
++	},
++	.id_table = frmnet_ctrl_id_table,
++	.probe = frmnet_ctrl_probe,
++	.remove = frmnet_ctrl_remove,
++};
 +
 +/* Called by the BAM-DMUX driver; may run in softirq context. */
 +static void frmnet_bam_notify(void *priv, int event, unsigned long data)
@@ -429,6 +583,9 @@ index 0000000..cbb4409
 +	if (!dev->online)
 +		return;
 +	dev->online = 0;
++	if (READ_ONCE(frmnet_active_dev) == dev)
++		WRITE_ONCE(frmnet_active_dev, NULL);
++	cancel_work_sync(&dev->ctrl_tx_work);
 +	cancel_work_sync(&dev->rx_work);
 +	frmnet_close_bam(dev);
 +
@@ -443,6 +600,12 @@ index 0000000..cbb4409
 +	spin_lock_irqsave(&dev->lock, flags);
 +	while (!list_empty(&dev->cpkt_resp_q)) {
 +		cpkt = list_first_entry(&dev->cpkt_resp_q,
++					struct rmnet_ctrl_pkt, list);
++		list_del(&cpkt->list);
++		rmnet_free_ctrl_pkt(cpkt);
++	}
++	while (!list_empty(&dev->ctrl_tx_q)) {
++		cpkt = list_first_entry(&dev->ctrl_tx_q,
 +					struct rmnet_ctrl_pkt, list);
 +		list_del(&cpkt->list);
 +		rmnet_free_ctrl_pkt(cpkt);
@@ -480,6 +643,7 @@ index 0000000..cbb4409
 +		goto err;
 +
 +	dev->online = 1;
++	WRITE_ONCE(frmnet_active_dev, dev);
 +	ret = frmnet_open_bam(dev);
 +	if (ret)
 +		pr_warn("rmnet: bam-dmux open failed: %d\n", ret);
@@ -504,6 +668,8 @@ index 0000000..cbb4409
 +		usb_ep_disable(dev->in);
 +	if (dev->notify && dev->notify->enabled)
 +		usb_ep_disable(dev->notify);
++	if (READ_ONCE(frmnet_active_dev) == dev)
++		WRITE_ONCE(frmnet_active_dev, NULL);
 +	dev->online = 0;
 +	return ret;
 +}
@@ -528,11 +694,15 @@ index 0000000..cbb4409
 +	if (!dev->online)
 +		return -ENOTCONN;
 +
++	req->complete = NULL;
++	req->context = NULL;
++
 +	switch ((ctrl->bRequestType << 8) | ctrl->bRequest) {
 +	case ((USB_DIR_OUT | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 +			| USB_CDC_SEND_ENCAPSULATED_COMMAND:
-+		/* TODO: forward the encapsulated QMI command to the modem. */
 +		ret = w_length;
++		req->complete = frmnet_cmd_complete;
++		req->context = dev;
 +		break;
 +	case ((USB_DIR_IN | USB_TYPE_CLASS | USB_RECIP_INTERFACE) << 8)
 +			| USB_CDC_GET_ENCAPSULATED_RESPONSE:
@@ -541,8 +711,7 @@ index 0000000..cbb4409
 +		spin_lock_irqsave(&dev->lock, flags);
 +		if (list_empty(&dev->cpkt_resp_q)) {
 +			spin_unlock_irqrestore(&dev->lock, flags);
-+			/* No pending QMI response: return zero-length success. */
-+			ret = 0;
++			ret = -EOPNOTSUPP;
 +			break;
 +		}
 +		cpkt = list_first_entry(&dev->cpkt_resp_q,
@@ -683,6 +852,10 @@ index 0000000..cbb4409
 +	struct frmnet_instance *inst = container_of(fi,
 +					struct frmnet_instance, func_inst);
 +
++	if (frmnet_ctrl_registered) {
++		unregister_rpmsg_driver(&frmnet_ctrl_driver);
++		frmnet_ctrl_registered = false;
++	}
 +	kfree(inst);
 +}
 +
@@ -696,6 +869,16 @@ index 0000000..cbb4409
 +	inst->func_inst.free_func_inst = frmnet_free_instance;
 +	config_group_init_type_name(&inst->func_inst.group, "",
 +				    &frmnet_func_type);
++	if (!frmnet_ctrl_registered) {
++		int ret = register_rpmsg_driver(&frmnet_ctrl_driver);
++
++		if (ret) {
++			pr_warn("rmnet: cannot register DATA40_CNTL rpmsg driver: %d\n", ret);
++			kfree(inst);
++			return ERR_PTR(ret);
++		}
++		frmnet_ctrl_registered = true;
++	}
 +	return &inst->func_inst;
 +}
 +
@@ -726,9 +909,11 @@ index 0000000..cbb4409
 +
 +	spin_lock_init(&dev->lock);
 +	INIT_LIST_HEAD(&dev->cpkt_resp_q);
++	INIT_LIST_HEAD(&dev->ctrl_tx_q);
 +	atomic_set(&dev->notify_count, 0);
 +	skb_queue_head_init(&dev->rx_q);
 +	INIT_WORK(&dev->rx_work, frmnet_rx_work);
++	INIT_WORK(&dev->ctrl_tx_work, frmnet_ctrl_tx_work);
 +
 +	return &dev->func;
 +}
